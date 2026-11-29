@@ -11,8 +11,7 @@
 | Test 2025 | log loss 0.627 (95% CI 0.608-0.647), accuracy 64.2% (62.3%-66.1%), Brier 0.219, AUC 0.702; n = 2,472 matches, 52 tournaments |
 | Baseline on test | Better-ranked player wins: accuracy 62.1%; rank-only logistic regression: log loss 0.638. Difference vs rank-only: -0.0108 (95% CI -0.0168 to -0.0054) |
 | Holdout 2026 (drift check) | log loss 0.611 (95% CI 0.594-0.633), accuracy 64.0% (61.3%-66.6%), Brier 0.213, AUC 0.719; n = 1,239 matches, 24 tournaments |
-| Intended use | Academic project on match prediction (MSc module) |
-| Not intended for | Betting, or judging individual players |
+| Intended use | Academic project on match prediction |
 | Version | Code code-v11 (commit 2d4d088a), data release v2, MLflow run 898afb18022a4a3193205b158dbecdb8 |
 
 ## Evaluation
