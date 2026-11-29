@@ -6,3 +6,8 @@ pandas==2.2.3
 pyarrow==23.0.1
 requests==2.32.4
 matplotlib==3.10.0
+joblib==1.6.0
+mlflow==3.18.0
+optuna==5.1.0
+PyYAML==6.0.3
+scikit-learn==1.6.1
