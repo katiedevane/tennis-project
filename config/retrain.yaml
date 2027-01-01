@@ -1,0 +1,28 @@
+# Continuous training (notebook 19). Logged with every retraining run (config_sha256).
+model_name: wta_match_model
+feature_table: tennis_features.match_features_v1      # written by notebook 15; new seasons arrive through the ingest pipeline
+
+# Extended training data: the champion was trained on 2016-24 (train + dev). The retrained model adds the
+# 2013-15 seasons, which were history-only ("warmup") before. 2010-12 stay history only, so every added
+# match still has at least three years of earlier matches behind its form and experience features.
+extended_training_seasons: [2013, 2024]
+
+# Unchanged since milestone 3, so every model is compared on exactly the same matches.
+test_season: 2025          # release v2, split=test
+holdout_season: 2026       # release v2, split=holdout_2026 (drift check)
+never_train_on: [test, holdout_2026]
+
+# Same model type and hyperparameters as the champion, so the comparison isolates the effect of the extra data.
+hyperparameters: from_champion
+
+# Promotion gate: the challenger replaces the champion only if its test log loss is lower AND the 95% interval
+# of the difference (challenger - champion, resampling whole tournaments) lies entirely below zero.
+promotion:
+  metric: log_loss
+  require_interval_below_zero: true
+n_boot: 2000
+
+# Deployment drill (notebook 19, Part 7): the live service with 2 workers, each re-reading the pointer every 5 s.
+drill:
+  workers: 2
+  poll_seconds: 5
