@@ -288,3 +288,136 @@ def mlflow_setup(mlflow, experiment, local=MLFLOW_DIR):
     if mlflow.get_experiment_by_name(experiment) is None:
         mlflow.create_experiment(experiment, artifact_location=f"file://{local}/artifacts")
     mlflow.set_experiment(experiment)
+
+
+# ---------------------------------------------------------------- serving: model store, promotion, local service
+# Used by notebooks 18 (inference service) and 19 (continuous training). The store layout is the one
+# serving/app.py reads: <prefix>/champion.json (which version to serve) and <prefix>/v<N>/{model.joblib,metadata.json}.
+
+SERVING_PREFIX = "models/serving"
+
+
+def feature_kinds(groups):
+    """Input features and how the service validates them: numeric (may be null), flag (0/1) or category (text)."""
+    kind = {"category": "category", "flag": "flag"}
+    return [{"name": n, "kind": kind.get(g, "numeric"), "group": g} for g, names in groups.items() for n in names]
+
+
+def json_row(row, cols):
+    """One feature row as JSON-ready values (NaN -> null, numpy types -> Python)."""
+    out = {}
+    for c in cols:
+        v = row[c]
+        if v is None or (isinstance(v, float) and np.isnan(v)):
+            out[c] = None
+        elif isinstance(v, (np.integer,)):
+            out[c] = int(v)
+        elif isinstance(v, (np.floating, float)):
+            out[c] = None if np.isnan(v) else float(v)
+        else:
+            out[c] = v if isinstance(v, (int, str)) else str(v)
+    return out
+
+
+def publish_version(bucket, version, pipeline, meta, prefix=SERVING_PREFIX):
+    """Write model version `version` to the serving store, once. If it is already there, the stored files are
+    kept (a version never changes) and their metadata is returned."""
+    import joblib
+    folder = f"{prefix}/v{version}"
+    if bucket.blob(f"{folder}/metadata.json").exists():
+        stored = json.loads(bucket.blob(f"{folder}/metadata.json").download_as_text())
+        print(f"version {version}: already in the serving store (kept as it is)")
+        return stored
+    buf = io.BytesIO()
+    joblib.dump(pipeline, buf)
+    raw = buf.getvalue()
+    meta = {**meta, "version": int(version), "model_sha256": sha256(raw), "model_bytes": len(raw)}
+    bucket.blob(f"{folder}/model.joblib").upload_from_string(raw, if_generation_match=0)
+    bucket.blob(f"{folder}/metadata.json").upload_from_string(json.dumps(meta, indent=1, default=float),
+                                                             content_type="application/json", if_generation_match=0)
+    print(f"version {version}: written to gs://.../{folder}/ ({len(raw) / 1024:.0f} KB)")
+    return meta
+
+
+def read_pointer(bucket, prefix=SERVING_PREFIX):
+    blob = bucket.blob(f"{prefix}/champion.json")
+    return json.loads(blob.download_as_text()) if blob.exists() else None
+
+
+def set_champion(bucket, version, reason, mlflow_client=None, model_name=None, prefix=SERVING_PREFIX):
+    """Point the service at model `version` (promotion or rollback), keeping a history of every change.
+    Also moves the MLflow registry alias 'champion', so the registry and the deployment agree."""
+    assert bucket.blob(f"{prefix}/v{version}/metadata.json").exists(), f"version {version} is not in the serving store"
+    blob = bucket.blob(f"{prefix}/champion.json")
+    old, generation = None, 0
+    if blob.exists():
+        blob.reload()
+        generation = blob.generation
+        old = json.loads(blob.download_as_text(if_generation_match=generation))
+    history = (old or {}).get("history", [])
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    history.append({"utc": stamp, "from": (old or {}).get("version"), "to": int(version), "reason": reason})
+    pointer = {"version": int(version), "path": f"v{version}", "since_utc": stamp, "reason": reason,
+               "previous": (old or {}).get("version"), "history": history}
+    # if_generation_match: fails instead of overwriting if someone else changed the pointer meanwhile
+    blob.upload_from_string(json.dumps(pointer, indent=1), content_type="application/json", if_generation_match=generation)
+    if mlflow_client is not None:
+        mlflow_client.set_registered_model_alias(model_name, "champion", str(version))
+    print(f"champion: version {(old or {}).get('version')} -> {version} ({reason})")
+    return pointer
+
+
+def mirror_store(bucket, local, prefix=SERVING_PREFIX):
+    """Copy the serving store to a local folder (for a service that cannot read the bucket itself)."""
+    n = 0
+    for b in bucket.list_blobs(prefix=prefix + "/"):
+        path = os.path.join(local, b.name[len(prefix) + 1:])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".part"
+        b.download_to_filename(tmp)
+        os.replace(tmp, path)                       # atomic: the service never reads a half-written file
+        n += 1
+    return n
+
+
+def start_service(store, port=8000, workers=1, poll_seconds=30, token="", app_dir="serving", project=None, timeout=90):
+    """Start the prediction service (uvicorn) as a separate process; wait until /health answers.
+    Returns (process, seconds until the service was ready)."""
+    import sys
+    import requests
+    env = {**os.environ, "MODEL_STORE": store, "POLL_SECONDS": str(poll_seconds), "RELOAD_TOKEN": token}
+    if project:
+        env["GOOGLE_CLOUD_PROJECT"] = project
+    cmd = [sys.executable, "-m", "uvicorn", "app:app", "--app-dir", app_dir, "--host", "127.0.0.1",
+           "--port", str(port), "--workers", str(workers), "--log-level", "warning"]
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    while time.perf_counter() - t0 < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError("service stopped:\n" + proc.stdout.read())
+        try:
+            if requests.get(f"http://127.0.0.1:{port}/health", timeout=1).status_code == 200:
+                return proc, time.perf_counter() - t0
+        except requests.RequestException:
+            pass
+        time.sleep(0.2)
+    proc.kill()
+    raise TimeoutError("service did not become ready")
+
+
+def stop_service(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def worker_versions(url, tries=30):
+    """Ask /health repeatedly and collect the model version each worker process reports."""
+    import requests
+    seen = {}
+    for _ in range(tries):
+        h = requests.get(f"{url}/health", timeout=5).json()
+        seen[h["pid"]] = h["model_version"]
+    return seen
